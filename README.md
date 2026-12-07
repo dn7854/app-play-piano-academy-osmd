@@ -72,6 +72,8 @@ The score page is the copy inside the app, `assets/academy-embed/index.html`. Th
 
 `npm run build:academy-embed` only checks that the snapshot is present. It does not copy the website embed.
 
+The snapshot carries the website's OSMD title, subtitle and pickup-measure fixes. The sources are `src/score/osmd/osmd-title.ts` and `src/score/osmd/osmd-pickup-measure-numbers.ts`. `node scripts/patch-academy-osmd-header.mjs` compiled them into the snapshot once (it refuses to run twice). After editing those files, restore a clean snapshot and run it again.
+
 MusicXML, MIDI, and MP3 files for pieces that have been opened are stored under the app cache. Offline, the page receives `load` with a blob `musicXmlUrl` built from the cached MusicXML. `data:` URLs are not accepted by the embed.
 
 ### Protocol version 1
