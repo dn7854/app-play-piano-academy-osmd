@@ -27,6 +27,15 @@ export function viewCursorHidden(mode: StudioView, transportOn: boolean, scoreTi
   return scoreTime < 0.05 || Math.abs(scoreTime - startTime) < 0.001;
 }
 
+/**
+ * Tapping a note on the score seeks there. In the score view (no keyboard) a tap
+ * does nothing while playback is not running, so the highlight and the seekbar
+ * stay where they are. While playing, and in the other views, taps seek as before.
+ */
+export function scoreTapSeeks(mode: StudioView, playing: boolean) {
+  return mode !== "view" || playing;
+}
+
 /** Waterfall replaces the engraved score with falling notes. */
 export function showsScore(mode: StudioView) {
   return mode !== "waterfall";

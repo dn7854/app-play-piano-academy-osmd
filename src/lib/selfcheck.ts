@@ -7,8 +7,8 @@ import { soundingEvents, tagHands, waitStartTime } from "./wait-hands";
 import { clampTempo, countIn, defaultBackingIndex, tempoBounds } from "./tempo";
 import { gateForSensitivity } from "./pitch";
 import { sessionAttempts } from "../audio/sessionProfile";
-import { parseStudioView, showsKeyboard, showsScore, viewCursorHidden } from "./studioView";
-import { clampPinchZoom, parseAppScoreEvent, PINCH_ZOOM_MAX, PINCH_ZOOM_MIN } from "../score/embedPatch";
+import { parseStudioView, scoreTapSeeks, showsKeyboard, showsScore, viewCursorHidden } from "./studioView";
+import { clampPinchZoom, parseAppScoreEvent, PINCH_ZOOM_MAX, PINCH_ZOOM_MIN, PINCH_ZOOM_UNDERSHOOT } from "../score/embedPatch";
 import { isPreviewLocked, PREVIEW_SECONDS } from "./preview-limit";
 
 function assert(condition: unknown, message: string) {
@@ -172,8 +172,14 @@ assert(viewCursorHidden("view", false, 2, 2), "wait to play's parked start count
 assert(!viewCursorHidden("score", false, 0) && !viewCursorHidden("waterfall", false, 0), "Keys and Waterfall views never hide it");
 
 // Pinch zoom and page badge messages from the score patch.
-assert(PINCH_ZOOM_MIN === 0.5 && PINCH_ZOOM_MAX === 3, "pinch range matches the zoom slider");
-assert(clampPinchZoom(4) === 3 && clampPinchZoom(0.2) === 0.5 && clampPinchZoom(1.37) === 1.37, "pinch clamp");
+assert(PINCH_ZOOM_MIN === 1 && PINCH_ZOOM_MAX === 3, "zoom range is 100% to 300%, matching the zoom slider");
+assert(clampPinchZoom(4) === 3 && clampPinchZoom(0.2) === 1 && clampPinchZoom(0.85) === 1 && clampPinchZoom(1.37) === 1.37, "zoom clamp never rests below 100%");
+assert(PINCH_ZOOM_UNDERSHOOT < 1 && PINCH_ZOOM_UNDERSHOOT > 0.5, "a live pinch may dip a little under 100%");
+
+// Score view: tapping the score does not seek while playback is not running.
+assert(!scoreTapSeeks("view", false), "score view, stopped: a tap does not seek");
+assert(scoreTapSeeks("view", true), "score view, playing: a tap still seeks");
+assert(scoreTapSeeks("score", false) && scoreTapSeeks("waterfall", false), "Keys view keeps tap to seek");
 const pageMsg = parseAppScoreEvent(JSON.stringify({ type: "d8rPage", page: 2, count: 5 }));
 assert(pageMsg?.kind === "page" && pageMsg.page === 2 && pageMsg.count === 5, "page message");
 assert(parseAppScoreEvent(JSON.stringify({ type: "d8rPage", page: 0, count: 5 })) === null, "page 0 rejected");

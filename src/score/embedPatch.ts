@@ -1,8 +1,13 @@
 import { pageContainScaleJs } from "../lib/embedScale";
 
-/** Pinch limits, the same range as the Score zoom slider. */
-export const PINCH_ZOOM_MIN = 0.5;
+/** Zoom limits, the same range as the Score zoom slider. 100% (fit) is the smallest zoom. */
+export const PINCH_ZOOM_MIN = 1;
 export const PINCH_ZOOM_MAX = 3;
+/**
+ * While two fingers are down, pinching in may shrink the page a little under 100%
+ * (down to this), like Acrobat. On release it snaps back to 100%.
+ */
+export const PINCH_ZOOM_UNDERSHOOT = 0.85;
 
 export function clampPinchZoom(zoom: number) {
   if (!Number.isFinite(zoom)) return 1;
@@ -10,7 +15,11 @@ export function clampPinchZoom(zoom: number) {
 }
 
 /** App-only commands for this patch. The embed ignores types it does not know. */
-export type AppScoreCommand = { type: "d8rCursor"; hidden: boolean } | { type: "d8rSync" };
+export type AppScoreCommand =
+  | { type: "d8rCursor"; hidden: boolean }
+  | { type: "d8rSync" }
+  | { type: "d8rFit" }
+  | { type: "d8rTurn"; dir: -1 | 1 };
 
 export function appScoreCommandScript(command: AppScoreCommand) {
   return `window.dispatchEvent(new MessageEvent("message", { data: ${JSON.stringify(command)} })); true;`;
@@ -45,7 +54,10 @@ export function parseAppScoreEvent(data: string): AppScoreEvent | null {
  * the WebView slot, and one finger can drag the page on both axes at once.
  * Two fingers pinch the zoom (reported to the app as `d8rZoom` so the slider
  * follows), the shown page is reported as `d8rPage`, and `d8rCursor` hides the
- * highlight bar. The website studio is not involved.
+ * highlight bar. Zoom never rests below 100%: pinching in may go a little under
+ * while the fingers are down, then snaps back. `d8rFit` returns to 100%, and
+ * `d8rTurn` turns a page for the arrows next to the page badge.
+ * The website studio is not involved.
  */
 export const APP_SCORE_PATCH = `(function () {
   function boot() {
@@ -106,6 +118,42 @@ export const APP_SCORE_PATCH = `(function () {
 
   function clampZoom(value) {
     return Math.min(${PINCH_ZOOM_MAX}, Math.max(${PINCH_ZOOM_MIN}, value));
+  }
+
+  // Live pinch: may dip a little under 100%.
+  function clampLive(value) {
+    return Math.min(${PINCH_ZOOM_MAX}, Math.max(${PINCH_ZOOM_UNDERSHOOT}, value));
+  }
+
+  // Back to 100% (fit). The app hears it, so the slider and the reset chip follow.
+  function fitZoom() {
+    if (Math.abs(zoom - 1) < 0.001) return;
+    zoom = 1;
+    refit();
+    post({ type: "d8rZoom", zoom: 1 });
+  }
+
+  // Page arrows: the embed turns pages on a horizontal swipe (pointerdown, then
+  // pointerup more than 60 px away). Repeat that swipe for it.
+  function turnPage(dir) {
+    var sheet = nodes();
+    if (!sheet) return;
+    var rect = sheet.scroller.getBoundingClientRect();
+    var y = rect.top + rect.height / 2;
+    var from = rect.left + rect.width / 2 + dir * 70;
+    var to = rect.left + rect.width / 2 - dir * 70;
+    function fire(type, x) {
+      var ev;
+      try {
+        ev = new PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, pointerType: "mouse", clientX: x, clientY: y, button: 0 });
+      } catch (err) {
+        ev = document.createEvent("MouseEvents");
+        ev.initMouseEvent(type, true, true, window, 0, x, y, x, y, false, false, false, false, 0, null);
+      }
+      sheet.scroller.dispatchEvent(ev);
+    }
+    fire("pointerdown", from);
+    fire("pointerup", to);
   }
 
   function currentScale(sheet) {
@@ -173,7 +221,7 @@ export const APP_SCORE_PATCH = `(function () {
     var message = readMessage(event.data);
     if (!message) return;
     if (message.type === "setZoom" && typeof message.zoom === "number" && message.zoom > 0) {
-      zoom = message.zoom;
+      zoom = clampZoom(message.zoom);
       schedule();
     } else if (message.type === "setLayout") {
       fit = message.layout === "portrait" ? "height" : "width";
@@ -183,6 +231,10 @@ export const APP_SCORE_PATCH = `(function () {
     } else if (message.type === "d8rSync") {
       lastPage = "";
       schedulePage();
+    } else if (message.type === "d8rFit") {
+      fitZoom();
+    } else if (message.type === "d8rTurn" && (message.dir === 1 || message.dir === -1)) {
+      turnPage(message.dir);
     }
   });
 
@@ -231,7 +283,8 @@ export const APP_SCORE_PATCH = `(function () {
     var pan = null;
     sheet.scroller.addEventListener("touchstart", function (event) {
       if (event.touches.length !== 1) {
-        pan = null;
+        // A second finger starts a pinch: the gesture is no longer a one-finger swipe.
+        if (pan) pan.pinched = true;
         return;
       }
       var touch = event.touches[0];
@@ -241,6 +294,7 @@ export const APP_SCORE_PATCH = `(function () {
         left: sheet.scroller.scrollLeft,
         top: sheet.scroller.scrollTop,
         moved: false,
+        pinched: false,
       };
     }, { passive: true });
     sheet.scroller.addEventListener("touchmove", function (event) {
@@ -255,16 +309,29 @@ export const APP_SCORE_PATCH = `(function () {
       sheet.scroller.scrollTop = pan.top - dy;
     }, { passive: false });
     sheet.scroller.addEventListener("touchcancel", function () { pan = null; });
+    // One finger lifted. A drag must not reach the embed as a tap. A horizontal
+    // flick turns the page: always when the page fits the width (100%), and when
+    // zoomed in only if the page is already at the edge in the swipe direction,
+    // so a pan across a zoomed page never turns it by accident.
     sheet.scroller.addEventListener("pointerup", function (event) {
       var gesture = pan;
       pan = null;
-      if (!gesture || !gesture.moved) return;
-      var overflows = sheet.scroller.scrollWidth > sheet.scroller.clientWidth + 2;
+      if (!gesture || !gesture.moved || gesture.pinched) return;
       var dx = event.clientX - gesture.x;
       var dy = event.clientY - gesture.y;
-      var flick = !overflows && Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5;
-      if (!flick) event.stopPropagation();
+      var flick = Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5;
+      if (flick && canTurn(sheet, gesture, dx)) return;
+      event.stopPropagation();
     }, true);
+    function canTurn(sheet, gesture, dx) {
+      // At 100% a swipe always turns the page, even if the fitted page is a little wider than the slot.
+      if (zoom <= 1.001) return true;
+      var maxLeft = sheet.scroller.scrollWidth - sheet.scroller.clientWidth;
+      if (maxLeft <= 2) return true;
+      // Next page: swipe to the left (dx < 0) at the right edge. Previous page: the opposite.
+      if (dx < 0) return gesture.left >= maxLeft - 3 && sheet.scroller.scrollLeft >= maxLeft - 3;
+      return gesture.left <= 3 && sheet.scroller.scrollLeft <= 3;
+    }
     // Pinch: the page scales around the point between the fingers. The app hears
     // the zoom when the fingers lift and keeps the slider in step.
     var pinch = null;
@@ -275,6 +342,7 @@ export const APP_SCORE_PATCH = `(function () {
     }
     sheet.scroller.addEventListener("touchstart", function (event) {
       if (event.touches.length !== 2) return;
+      if (pan) pan.pinched = true;
       var mid = between(event.touches);
       var rect = sheet.wrap.getBoundingClientRect();
       var scale = currentScale(sheet);
@@ -285,7 +353,7 @@ export const APP_SCORE_PATCH = `(function () {
       event.preventDefault();
       var mid = between(event.touches);
       if (pinch.dist < 8) return;
-      var next = clampZoom(pinch.zoom * mid.dist / pinch.dist);
+      var next = clampLive(pinch.zoom * mid.dist / pinch.dist);
       if (Math.abs(next - zoom) < 0.002) return;
       zoom = next;
       pinch.changed = true;
@@ -299,6 +367,13 @@ export const APP_SCORE_PATCH = `(function () {
       if (!pinch || (event.touches && event.touches.length >= 2)) return;
       var changed = pinch.changed;
       pinch = null;
+      if (zoom < 1) {
+        // Released under 100%: snap back to fit.
+        zoom = 1;
+        refit();
+        post({ type: "d8rZoom", zoom: 1 });
+        return;
+      }
       if (changed) post({ type: "d8rZoom", zoom: Math.round(zoom * 100) / 100 });
     }
     sheet.scroller.addEventListener("touchend", endPinch);

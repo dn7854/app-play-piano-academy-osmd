@@ -156,7 +156,7 @@ export function SidePanel({
             <Text style={styles.rowValue}>{Math.round(zoomLabel * 100)}%</Text>
           </View>
           <Slider
-            minimumValue={0.5}
+            minimumValue={1}
             maximumValue={3}
             step={0.05}
             value={zoomLabel}

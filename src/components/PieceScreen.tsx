@@ -24,11 +24,12 @@ import { usePitch } from "../pitch/usePitch";
 import { usePitchSensitivity } from "../pitch/sensitivity";
 import { usePurchases } from "../purchases";
 import { setAudioSession } from "../audio/session";
-import { showsKeyboard, showsScore, viewCursorHidden } from "../lib/studioView";
+import { scoreTapSeeks, showsKeyboard, showsScore, viewCursorHidden } from "../lib/studioView";
 import { ACOUSTIC_MIC_KEY, MIDI_TOGGLE_KEY, usePersistedBoolean, usePersistedStudioView } from "../lib/studioPrefs";
 import { config } from "../config";
 import * as FileSystem from "expo-file-system/legacy";
 import { ScoreWebView } from "../score/ScoreWebView";
+import { clampPinchZoom } from "../score/embedPatch";
 import { TABLET_MIN, fonts, light, studioNav } from "../theme";
 
 function groupBacking(files: { label: string; bpm: number | null; url: string }[]) {
@@ -321,7 +322,7 @@ export function PieceScreen({ id, collection }: { id: string; collection?: strin
         playback.stop();
         setPlayMode(false);
       }}
-      onZoom={setZoom}
+      onZoom={(value) => setZoom(clampPinchZoom(value))}
       onTempo={() => setTempoOpen(true)}
       onBacking={setBackingIndex}
       onMic={() => acoustic.setValue(!acoustic.value)}
@@ -405,9 +406,11 @@ export function PieceScreen({ id, collection }: { id: string; collection?: strin
             layout={(landscape ? (tablet ? "landscape-tablet" : "landscape-phone") : "portrait") satisfies EmbedLayoutName}
             zoom={zoom}
             cursorHidden={cursorHidden}
-            onPinchZoom={setZoom}
+            onPinchZoom={(value) => setZoom(clampPinchZoom(value))}
             onLoaded={setScore}
-            onNoteTapped={(tap) => playback.seek(tap.time, playback.playing)}
+            onNoteTapped={(tap) => {
+              if (scoreTapSeeks(viewMode, playback.playing)) playback.seek(tap.time, playback.playing);
+            }}
           />
         </View>
         {scoreShown ? (

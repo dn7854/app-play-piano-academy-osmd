@@ -1,7 +1,7 @@
 import { Asset } from "expo-asset";
 import * as FileSystem from "expo-file-system/legacy";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Platform, StyleSheet, Text, View } from "react-native";
+import { ActivityIndicator, Platform, Pressable, StyleSheet, Text, View } from "react-native";
 import { WebView, type WebViewMessageEvent } from "react-native-webview";
 import {
   parseEmbedEvent,
@@ -256,8 +256,49 @@ export function ScoreWebView({
         />
       ) : null}
       {phase === "ready" && page && !missingOffline ? (
-        <View style={styles.pageBadge} pointerEvents="none">
-          <Text style={styles.pageText}>{page.page} / {page.count}</Text>
+        <View style={styles.pageBar} pointerEvents="box-none">
+          {zoom > 1.001 ? (
+            <Pressable
+              onPress={() => sendApp({ type: "d8rFit" })}
+              style={styles.pageChip}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel="Reset zoom to 100 percent"
+            >
+              <Text style={styles.pageText}>100%</Text>
+            </Pressable>
+          ) : null}
+          {page && page.count > 1 ? (
+            <>
+              <Pressable
+                onPress={() => sendApp({ type: "d8rTurn", dir: -1 })}
+                disabled={page.page <= 1}
+                style={[styles.pageChip, styles.pageArrow, page.page <= 1 && styles.pageOff]}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="Previous page"
+              >
+                <Text style={styles.pageArrowText}>‹</Text>
+              </Pressable>
+              <View style={styles.pageChip} pointerEvents="none">
+                <Text style={styles.pageText}>{page.page} / {page.count}</Text>
+              </View>
+              <Pressable
+                onPress={() => sendApp({ type: "d8rTurn", dir: 1 })}
+                disabled={page.page >= page.count}
+                style={[styles.pageChip, styles.pageArrow, page.page >= page.count && styles.pageOff]}
+                hitSlop={6}
+                accessibilityRole="button"
+                accessibilityLabel="Next page"
+              >
+                <Text style={styles.pageArrowText}>›</Text>
+              </Pressable>
+            </>
+          ) : page ? (
+            <View style={styles.pageChip} pointerEvents="none">
+              <Text style={styles.pageText}>{page.page} / {page.count}</Text>
+            </View>
+          ) : null}
         </View>
       ) : null}
       {phase !== "ready" ? (
@@ -291,15 +332,31 @@ const styles = StyleSheet.create({
     padding: 28,
     backgroundColor: "rgba(255,252,242,0.9)",
   },
-  // Current page, bottom right of the score just above the playback bar's timer.
-  pageBadge: {
+  // Current page with small arrows, bottom right of the score just above the playback bar's timer.
+  pageBar: {
     position: "absolute",
     right: 8,
     bottom: 6,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 4,
+  },
+  pageChip: {
+    minWidth: 22,
+    height: 20,
     paddingHorizontal: 7,
-    paddingVertical: 2,
     borderRadius: 9,
+    alignItems: "center",
+    justifyContent: "center",
     backgroundColor: "rgba(15,23,42,0.55)",
+  },
+  pageArrow: { paddingHorizontal: 6 },
+  pageOff: { opacity: 0.35 },
+  pageArrowText: {
+    fontFamily: fonts.semibold,
+    color: "#f8fafc",
+    fontSize: 15,
+    lineHeight: 17,
   },
   pageText: {
     fontFamily: fonts.semibold,
