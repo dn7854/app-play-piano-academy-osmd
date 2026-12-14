@@ -1,12 +1,14 @@
 import { ApiError, flowEndpointMissing, normalizeFlow } from "../api/client";
-import { parseMidi } from "./midi";
+import { parseMidi, type MidiNote } from "./midi";
 import { notesFromEmbed, osmdHalfToneToMidi, parseEmbedCommand, parseEmbedEvent, protocolCompatible, PROTOCOL_VERSION, wholeToSeconds } from "./protocol";
 import { pageContainScale } from "./embedScale";
-import { matchAnyExpected, openingAnchor, waitingNotes } from "./notes";
+import { matchAnyExpected, nextEventTime, openingAnchor, waitChordAt, waitingNotes } from "./notes";
+import { soundingEvents, tagHands, waitStartTime } from "./wait-hands";
 import { clampTempo, countIn, defaultBackingIndex, tempoBounds } from "./tempo";
 import { gateForSensitivity } from "./pitch";
 import { sessionAttempts } from "../audio/sessionProfile";
-import { parseStudioView, showsKeyboard, showsScore } from "./studioView";
+import { parseStudioView, showsKeyboard, showsScore, viewCursorHidden } from "./studioView";
+import { clampPinchZoom, parseAppScoreEvent, PINCH_ZOOM_MAX, PINCH_ZOOM_MIN } from "../score/embedPatch";
 import { isPreviewLocked, PREVIEW_SECONDS } from "./preview-limit";
 
 function assert(condition: unknown, message: string) {
@@ -78,6 +80,107 @@ if (loaded?.kind === "loaded") {
   assert(flat[0].note === 60 && flat[2].note === 67, "osmd halfTone becomes midi");
   assert(openingAnchor(flat) === 64, "opening anchor is the highest note of the first chord");
 }
+
+// Wait to play follows the hand toggles. Two staves, the left hand starts first (60 bpm: seconds = beats).
+{
+  const step = (index: number, seconds: number, pitches: [number, number][]) => ({
+    index,
+    measureIndex: 0,
+    whole: seconds / 4,
+    seconds,
+    pitches: pitches.map(([midi, staff]) => ({ midi, staff })),
+  });
+  // OSMD half tones: midi - 12.
+  const steps = notesFromEmbed([
+    step(0, 0, [[36, 2]]), // LH C3
+    step(1, 1, [[43, 2]]), // LH G3
+    step(2, 2, [[52, 1], [36, 2]]), // RH E4 + LH C3
+    step(3, 3, [[55, 1]]), // RH G4
+    step(4, 4, [[48, 1], [48, 2]]), // C4 played by both hands
+  ]);
+  const m = (time: number, note: number, channel: number): MidiNote => ({ time, duration: 0.5, note, velocity: 90, track: 0, channel });
+  const midiList = [m(0, 48, 1), m(1, 55, 1), m(2, 64, 0), m(2, 48, 1), m(3, 67, 0), m(4, 60, 0), m(4, 60, 1)];
+  const tagged = tagHands(steps, midiList);
+  const at = (hidden: ("right" | "left")[]) => soundingEvents(tagged, hidden);
+  const start = (hidden: ("right" | "left")[], t = 0, waitMode = true) => waitStartTime(t, at(hidden), { waitMode, hidden });
+  const pitches = (list: { note: number }[]) => list.map((n) => n.note).sort((a, b) => a - b).join();
+
+  // Windows: 50 ms for the current chord, 20 ms for the next one.
+  const win = waitChordAt([{ time: 1, duration: 1, note: 60 }, { time: 1.04, duration: 1, note: 64 }, { time: 1.06, duration: 1, note: 67 }], 1);
+  assert(pitches(win) === "60,64", "chord window is 50 ms");
+  const nextGroup = waitChordAt([{ time: 2, duration: 1, note: 60 }, { time: 2.015, duration: 1, note: 64 }, { time: 2.03, duration: 1, note: 67 }], 0);
+  assert(pitches(nextGroup) === "60,64", "next chord window is 20 ms");
+  assert(waitingNotes(steps, 0).join() === "48", "waitingNotes still returns pitches");
+
+  // Hands are marked from the MIDI channels, shared notes carry both, staff is the fallback.
+  assert(tagged[0].hands?.join() === "left", "LH step is left");
+  assert(tagged[2].hands?.join() === "right" && tagged[3].hands?.join() === "left", "chord notes split by hand");
+  assert(tagged[tagged.length - 2].hands?.length === 2, "unison note belongs to both hands");
+  const noMatch = tagHands(notesFromEmbed([step(0, 0, [[100, 1]]), step(1, 1, [[100, 2]])]), midiList);
+  assert(noMatch[0].hands?.join() === "right" && noMatch[1].hands?.join() === "left", "no MIDI match uses the staff");
+  assert(tagHands(steps, []) === steps, "no MIDI file leaves notes unmarked");
+  assert(soundingEvents(steps, ["left"]).length === steps.length, "unmarked notes are never hidden");
+  const fromMidi = tagHands(midiList, midiList);
+  assert(fromMidi[0].hands?.join() === "left" && fromMidi[2].hands?.join() === "right", "MIDI notes use their channel");
+
+  // Both hands: nothing hidden, starts on the very first note.
+  assert(at([]).length === steps.length, "both hands keep every note");
+  assert(start([]) === 0 && waitingNotes(at([]), 0).join() === "48", "both hands start at 0");
+
+  // Right hand only: waits for the right hand, starts on its first note (2 s), skips the left hand's.
+  assert(at(["left"]).every((n) => n.hands?.includes("right")), "left hand dropped");
+  assert(start(["left"]) === 2, "right hand starts on its first note");
+  assert(waitingNotes(at(["left"]), 0).join() === "64", "right hand waits for E4 only");
+  assert(waitingNotes(at(["left"]), 2).join() === "64", "same chord once parked");
+  assert(nextEventTime(at(["left"]), 2, 8) === 3, "right hand steps to its next note");
+  assert(nextEventTime(at(["left"]), 3, 8) === 4, "then to the shared note");
+  assert(nextEventTime(at(["left"]), 4, 8) === 8, "then to the end");
+
+  // Left hand only: starts at 0, skips the right hand's chord notes.
+  assert(start(["right"]) === 0, "left hand starts at 0");
+  assert(waitingNotes(at(["right"]), 2).join() === "48", "left hand waits for C3 only in the chord");
+  assert(nextEventTime(at(["right"]), 0, 8) === 1 && nextEventTime(at(["right"]), 1, 8) === 2, "left hand steps");
+  assert(waitingNotes(at(["right"]), 3).join() === "60", "left hand skips the right hand's G4 to the shared note");
+
+  // Wait off, both hidden, and anywhere but the start: unchanged.
+  assert(start(["left"], 0, false) === 0, "wait off never moves the start");
+  assert(start(["left", "right"]) === 0, "both hands hidden leaves the start");
+  assert(start(["left"], 2.5) === 2.5 && start(["left"], 1) === 1, "mid piece is left alone");
+
+  // Selection change while stopped: the start follows the toggles (right only -> both -> left only -> right only).
+  const seq = [["left"], [], ["right"], ["left"]].map((hidden) => start(hidden as ("right" | "left")[]));
+  assert(seq.join() === "2,0,0,2", "start follows the selection");
+
+  // Restart: seeking to 0 lands on the same start again.
+  assert(start(["left"], 0) === start(["left"], 0.0005), "restart lands on the start");
+
+  // Pickup: the right hand has a pickup note at 0, the left hand enters a bar later.
+  const pick = notesFromEmbed([step(0, 0, [[52, 1]]), step(1, 1, [[40, 2], [55, 1]]), step(2, 2, [[57, 1]])]);
+  const pickTagged = tagHands(pick, [m(0, 64, 0), m(1, 52, 1), m(1, 67, 0), m(2, 69, 0)]);
+  const pickStart = (hidden: ("right" | "left")[]) => waitStartTime(0, soundingEvents(pickTagged, hidden), { waitMode: true, hidden });
+  assert(pickStart(["left"]) === 0, "right hand pickup starts at 0");
+  assert(pickStart(["right"]) === 1, "left hand skips the pickup");
+  assert(pickStart([]) === 0, "both hands start on the pickup");
+}
+
+// Score view hides the highlight bar at the start until Play; other views never hide it.
+assert(viewCursorHidden("view", false, 0), "score view hides the bar at the start");
+assert(!viewCursorHidden("view", true, 0), "pressing Play shows it");
+assert(!viewCursorHidden("view", false, 12.5), "paused mid-piece keeps it");
+assert(viewCursorHidden("view", false, 0.01), "rewound to the start hides it again");
+assert(viewCursorHidden("view", false, 2, 2), "wait to play's parked start counts as the start");
+assert(!viewCursorHidden("score", false, 0) && !viewCursorHidden("waterfall", false, 0), "Keys and Waterfall views never hide it");
+
+// Pinch zoom and page badge messages from the score patch.
+assert(PINCH_ZOOM_MIN === 0.5 && PINCH_ZOOM_MAX === 3, "pinch range matches the zoom slider");
+assert(clampPinchZoom(4) === 3 && clampPinchZoom(0.2) === 0.5 && clampPinchZoom(1.37) === 1.37, "pinch clamp");
+const pageMsg = parseAppScoreEvent(JSON.stringify({ type: "d8rPage", page: 2, count: 5 }));
+assert(pageMsg?.kind === "page" && pageMsg.page === 2 && pageMsg.count === 5, "page message");
+assert(parseAppScoreEvent(JSON.stringify({ type: "d8rPage", page: 0, count: 5 })) === null, "page 0 rejected");
+const zoomMsg = parseAppScoreEvent(JSON.stringify({ type: "d8rZoom", zoom: 1.5 }));
+assert(zoomMsg?.kind === "zoom" && zoomMsg.zoom === 1.5, "zoom message");
+assert(parseAppScoreEvent(JSON.stringify({ type: "ready", protocolVersion: 1 })) === null, "embed messages pass through");
+assert(parseAppScoreEvent("not json") === null, "bad json ignored");
 
 assert(osmdHalfToneToMidi(48) === 60, "middle C");
 assert(osmdHalfToneToMidi(9) === 21, "A0");

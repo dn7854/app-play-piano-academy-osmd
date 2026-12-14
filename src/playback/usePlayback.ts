@@ -3,7 +3,8 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { cancelCountIn, playClick, scheduleCountIn } from "../audio/piano";
 import { playPianoNote } from "../hooks/usePianoSound";
 import { isPreviewLocked } from "../lib/preview-limit";
-import { nextEventTime, soundingNotes, waitingNotes, type TimedNote } from "../lib/notes";
+import { nextEventTime, soundingNotes, waitingNotes, type Hand, type TimedNote } from "../lib/notes";
+import { waitStartTime } from "../lib/wait-hands";
 import { diagnosticText, recordDiagnostic } from "../lib/diagnostics";
 import { backingPlaybackRate, countIn, tempoRatio } from "../lib/tempo";
 
@@ -50,9 +51,12 @@ const empty: Snap = {
 
 /** Silence after Play, so the audio graph is awake before the first knock. */
 const COUNT_IN_LEAD_SECONDS = 0.45;
+const NO_HANDS: Hand[] = [];
 
 export function usePlayback({
   notes,
+  waitNotes,
+  waitHidden = NO_HANDS,
   pieceBpm,
   duration,
   timeSignature,
@@ -64,6 +68,10 @@ export function usePlayback({
   onPaywall,
 }: {
   notes: TimedNote[];
+  /** What wait to play asks for: `notes` without the hidden hands. Defaults to `notes`. */
+  waitNotes?: TimedNote[];
+  /** Hands switched off in the panel. */
+  waitHidden?: Hand[];
   pieceBpm: number;
   duration: number;
   timeSignature: string | null;
@@ -88,6 +96,10 @@ export function usePlayback({
     gated,
   });
   live.current = { pieceBpm, duration, backing, playMode, waitMode, selectedBpm, gated };
+  const waitRef = useRef<TimedNote[]>(waitNotes ?? notes);
+  waitRef.current = waitNotes ?? notes;
+  const waitHiddenRef = useRef(waitHidden);
+  waitHiddenRef.current = waitHidden;
   const onPaywallRef = useRef(onPaywall);
   onPaywallRef.current = onPaywall;
   const playingRef = useRef(false);
@@ -102,6 +114,13 @@ export function usePlayback({
   const frame = useRef(0);
   const correctRef = useRef(0);
   const epoch = useRef(0);
+  // Wait to play with one hand shown starts on that hand's first note. `parked` is where
+  // that start was last placed, so a later change of hands can move it again.
+  const parked = useRef<number | null>(null);
+  const startOf = useCallback(
+    (t: number) => waitStartTime(t, waitRef.current, { waitMode: live.current.waitMode, hidden: waitHiddenRef.current }),
+    [],
+  );
 
   const player = useCallback(() => {
     if (playerRef.current) return playerRef.current;
@@ -159,11 +178,13 @@ export function usePlayback({
   }, [pauseBacking, publish]);
 
   const arm = useCallback(
-    (seconds: number) => {
+    (requested: number) => {
+      const seconds = startOf(requested);
+      parked.current = seconds > requested + 0.001 ? seconds : null;
       scoreRef.current = seconds;
       lastWall.current = performance.now();
       playingRef.current = true;
-      const waiting = live.current.waitMode ? waitingNotes(notesRef.current, seconds) : [];
+      const waiting = live.current.waitMode ? waitingNotes(waitRef.current, seconds) : [];
       recordDiagnostic("play", `audio start t=${seconds.toFixed(2)} backing=${live.current.backing ? "yes" : "no"}`);
       const track = live.current.backing;
       if (track && waiting.length === 0) {
@@ -187,7 +208,7 @@ export function usePlayback({
         true,
       );
     },
-    [player, publish, syncBacking],
+    [player, publish, startOf, syncBacking],
   );
 
   const seek = useCallback(
@@ -201,9 +222,12 @@ export function usePlayback({
         onPaywallRef.current();
       }
       if (!isPreviewLocked(live.current.gated, next)) paywallLatch.current = false;
+      const landed = startOf(next);
+      parked.current = landed > next + 0.001 ? landed : null;
+      next = landed;
       scoreRef.current = next;
       syncBacking(next, resume && !live.current.waitMode);
-      const waiting = live.current.waitMode && resume ? waitingNotes(notesRef.current, next) : [];
+      const waiting = live.current.waitMode && resume ? waitingNotes(waitRef.current, next) : [];
       publish(
         {
           playing: resume,
@@ -214,7 +238,7 @@ export function usePlayback({
         true,
       );
     },
-    [publish, syncBacking],
+    [publish, startOf, syncBacking],
   );
 
   const begin = useCallback(
@@ -292,8 +316,8 @@ export function usePlayback({
       onPaywallRef.current();
       return;
     }
-    begin(scoreRef.current < 0.05);
-  }, [begin, stop]);
+    begin(scoreRef.current < 0.05 || Math.abs(scoreRef.current - startOf(0)) < 0.001);
+  }, [begin, startOf, stop]);
 
   const onNote = useCallback(
     (midi: number, source: "key" | "midi" | "mic") => {
@@ -315,7 +339,7 @@ export function usePlayback({
         timers.current.push(setTimeout(() => publish({ success: [] }, true), 420));
         return;
       }
-      const expected = waitingNotes(notesRef.current, scoreRef.current);
+      const expected = waitingNotes(waitRef.current, scoreRef.current);
       if (!expected.includes(midi)) {
         publish({ wrong: [midi], success: [] }, true);
         timers.current.push(setTimeout(() => publish({ wrong: [] }, true), 360));
@@ -323,7 +347,7 @@ export function usePlayback({
       }
       if (now - advanceLock.current < 280) return;
       advanceLock.current = now;
-      const next = nextEventTime(notesRef.current, scoreRef.current, live.current.duration);
+      const next = nextEventTime(waitRef.current, scoreRef.current, live.current.duration);
       correctRef.current += 1;
       publish({ success: [midi], wrong: [], correctHits: correctRef.current }, true);
       timers.current.push(setTimeout(() => publish({ success: [] }, true), 420));
@@ -341,6 +365,20 @@ export function usePlayback({
   useEffect(() => {
     notesRef.current = notes;
   }, [notes]);
+
+  // Stopped at the start: wait to play parks on the shown hand's first note. Changing the
+  // hands, the mode or the score moves it again; away from the start nothing moves.
+  useEffect(() => {
+    if (playingRef.current || snapRef.current.arming || snapRef.current.countdown != null) return;
+    const here = scoreRef.current;
+    const atStart = here <= 0.001 || (parked.current != null && Math.abs(here - parked.current) < 0.001);
+    if (!atStart) return;
+    const target = startOf(0);
+    parked.current = target > 0.001 ? target : null;
+    if (Math.abs(target - here) < 0.001) return;
+    scoreRef.current = target;
+    publish({ waiting: [], active: [], ended: false }, true);
+  }, [waitMode, waitNotes, waitHidden, notes, startOf, publish]);
 
   useEffect(() => {
     const audio = player();
@@ -378,7 +416,7 @@ export function usePlayback({
       lastWall.current = now;
       const list = notesRef.current;
       if (state.waitMode) {
-        const waiting = waitingNotes(list, scoreRef.current);
+        const waiting = waitingNotes(waitRef.current, scoreRef.current);
         if (waiting.length) {
           pauseBacking();
           publish({ waiting, active: waiting, playing: true });

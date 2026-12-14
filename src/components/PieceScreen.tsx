@@ -16,14 +16,15 @@ import { TempoModal } from "./TempoModal";
 import { useMidiController } from "../hooks/useMidiController";
 import { recordDiagnostic } from "../lib/diagnostics";
 import { notesFromEmbed, type EmbedLayoutName, type LoadedScore } from "../lib/protocol";
-import { matchAnyExpected, soundingNotes, type TimedNote } from "../lib/notes";
+import { matchAnyExpected, soundingNotes, type Hand, type TimedNote } from "../lib/notes";
+import { soundingEvents, tagHands, waitStartTime } from "../lib/wait-hands";
 import { clampTempo, defaultBackingIndex } from "../lib/tempo";
 import { usePlayback } from "../playback/usePlayback";
 import { usePitch } from "../pitch/usePitch";
 import { usePitchSensitivity } from "../pitch/sensitivity";
 import { usePurchases } from "../purchases";
 import { setAudioSession } from "../audio/session";
-import { showsKeyboard, showsScore } from "../lib/studioView";
+import { showsKeyboard, showsScore, viewCursorHidden } from "../lib/studioView";
 import { ACOUSTIC_MIC_KEY, MIDI_TOGGLE_KEY, usePersistedBoolean, usePersistedStudioView } from "../lib/studioPrefs";
 import { config } from "../config";
 import * as FileSystem from "expo-file-system/legacy";
@@ -161,8 +162,22 @@ export function PieceScreen({ id, collection }: { id: string; collection?: strin
   const backing = chosen ? { uri: cachedTrack?.localUri || chosen.url, bpm: chosen.bpm } : null;
   const gated = Boolean(piece?.isPremium) && !pro;
 
+  // Wait to play follows the Right hand / Left hand toggles: it asks only for the shown hands.
+  const hiddenHands = useMemo<Hand[]>(() => {
+    const hidden: Hand[] = [];
+    if (!showRight) hidden.push("right");
+    if (!showLeft) hidden.push("left");
+    return hidden;
+  }, [showLeft, showRight]);
+  const waitNotes = useMemo(
+    () => soundingEvents(tagHands(notes, cached?.midiNotes ?? []), hiddenHands),
+    [notes, cached?.midiNotes, hiddenHands],
+  );
+
   const playback = usePlayback({
     notes,
+    waitNotes,
+    waitHidden: hiddenHands,
     pieceBpm,
     duration,
     timeSignature: piece?.timeSignature ?? null,
@@ -322,6 +337,12 @@ export function PieceScreen({ id, collection }: { id: string; collection?: strin
 
   const counting = playback.countdown != null;
   const transportOn = playback.playing || counting || playback.arming;
+  const cursorHidden = viewCursorHidden(
+    viewMode,
+    transportOn,
+    playback.scoreTime,
+    waitStartTime(0, waitNotes, { waitMode, hidden: hiddenHands }),
+  );
   const phoneLandscape = landscape && !tablet;
   // The cutout is often reported on one side only. Phone landscape uses that larger inset on the right too.
   const edgeRight = phoneLandscape ? Math.max(insets.left, insets.right) : insets.right;
@@ -383,6 +404,8 @@ export function PieceScreen({ id, collection }: { id: string; collection?: strin
             waitMode={waitMode}
             layout={(landscape ? (tablet ? "landscape-tablet" : "landscape-phone") : "portrait") satisfies EmbedLayoutName}
             zoom={zoom}
+            cursorHidden={cursorHidden}
+            onPinchZoom={setZoom}
             onLoaded={setScore}
             onNoteTapped={(tap) => playback.seek(tap.time, playback.playing)}
           />

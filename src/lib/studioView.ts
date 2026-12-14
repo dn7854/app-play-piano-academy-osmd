@@ -17,6 +17,16 @@ export function showsKeyboard(mode: StudioView) {
   return mode !== "view";
 }
 
+/**
+ * Score view (no keyboard): the highlight bar is hidden at the start of the piece
+ * until Play is pressed, then follows playback. Stopped and back at the start
+ * (0, or wait to play's first note of the shown hand) it is hidden again.
+ */
+export function viewCursorHidden(mode: StudioView, transportOn: boolean, scoreTime: number, startTime = 0) {
+  if (mode !== "view" || transportOn) return false;
+  return scoreTime < 0.05 || Math.abs(scoreTime - startTime) < 0.001;
+}
+
 /** Waterfall replaces the engraved score with falling notes. */
 export function showsScore(mode: StudioView) {
   return mode !== "waterfall";

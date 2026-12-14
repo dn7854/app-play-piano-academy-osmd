@@ -1,9 +1,51 @@
 import { pageContainScaleJs } from "../lib/embedScale";
 
+/** Pinch limits, the same range as the Score zoom slider. */
+export const PINCH_ZOOM_MIN = 0.5;
+export const PINCH_ZOOM_MAX = 3;
+
+export function clampPinchZoom(zoom: number) {
+  if (!Number.isFinite(zoom)) return 1;
+  return Math.min(PINCH_ZOOM_MAX, Math.max(PINCH_ZOOM_MIN, zoom));
+}
+
+/** App-only commands for this patch. The embed ignores types it does not know. */
+export type AppScoreCommand = { type: "d8rCursor"; hidden: boolean } | { type: "d8rSync" };
+
+export function appScoreCommandScript(command: AppScoreCommand) {
+  return `window.dispatchEvent(new MessageEvent("message", { data: ${JSON.stringify(command)} })); true;`;
+}
+
+/** Messages this patch posts to the app, next to the embed's own protocol. */
+export type AppScoreEvent = { kind: "page"; page: number; count: number } | { kind: "zoom"; zoom: number };
+
+export function parseAppScoreEvent(data: string): AppScoreEvent | null {
+  let body: unknown;
+  try {
+    body = JSON.parse(data);
+  } catch {
+    return null;
+  }
+  if (!body || typeof body !== "object") return null;
+  const row = body as Record<string, unknown>;
+  if (row.type === "d8rPage") {
+    const page = typeof row.page === "number" ? Math.round(row.page) : NaN;
+    const count = typeof row.count === "number" ? Math.round(row.count) : NaN;
+    if (!(count >= 1) || !(page >= 1) || page > count) return null;
+    return { kind: "page", page, count };
+  }
+  if (row.type === "d8rZoom" && typeof row.zoom === "number" && Number.isFinite(row.zoom)) {
+    return { kind: "zoom", zoom: clampPinchZoom(row.zoom) };
+  }
+  return null;
+}
+
 /**
  * Runs inside the bundled score page. Every layout fits one A4 page inside
  * the WebView slot, and one finger can drag the page on both axes at once.
- * The website studio is not involved.
+ * Two fingers pinch the zoom (reported to the app as `d8rZoom` so the slider
+ * follows), the shown page is reported as `d8rPage`, and `d8rCursor` hides the
+ * highlight bar. The website studio is not involved.
  */
 export const APP_SCORE_PATCH = `(function () {
   function boot() {
@@ -15,6 +57,110 @@ export const APP_SCORE_PATCH = `(function () {
   var NATURAL_H = NATURAL_W * 297 / 210;
   var zoom = 1;
   var fit = "height";
+
+  function post(payload) {
+    var bridge = window.ReactNativeWebView;
+    if (bridge && bridge.postMessage) bridge.postMessage(JSON.stringify(payload));
+  }
+
+  // Highlight bar (OSMD cursor image) hidden by a class, so OSMD can keep moving it.
+  var cursorStyle = null;
+  function setCursorHidden(hidden) {
+    if (!cursorStyle) {
+      cursorStyle = document.createElement("style");
+      cursorStyle.textContent = "html.d8r-hide-cursor img[id^='cursorImg']{visibility:hidden !important;}";
+      (document.head || document.documentElement).appendChild(cursorStyle);
+    }
+    if (hidden) document.documentElement.classList.add("d8r-hide-cursor");
+    else document.documentElement.classList.remove("d8r-hide-cursor");
+  }
+
+  // The embed shows one page at a time and hides the others with display: none.
+  var lastPage = "";
+  function checkPage() {
+    var cream = document.querySelector(".osmd-cream");
+    if (!cream) return;
+    var pages = cream.querySelectorAll("[id^='osmdCanvasPage']");
+    var count = 0;
+    var current = 0;
+    for (var i = 0; i < pages.length; i++) {
+      var number = pages[i].id.slice("osmdCanvasPage".length);
+      if (!/^[0-9]+$/.test(number)) continue;
+      count++;
+      if (!current && pages[i].style.display !== "none") current = Number(number);
+    }
+    if (!count || !current) return;
+    var key = current + "/" + count;
+    if (key === lastPage) return;
+    lastPage = key;
+    post({ type: "d8rPage", page: current, count: count });
+  }
+  var pageFrame = 0;
+  function schedulePage() {
+    if (pageFrame) return;
+    pageFrame = requestAnimationFrame(function () {
+      pageFrame = 0;
+      checkPage();
+    });
+  }
+
+  function clampZoom(value) {
+    return Math.min(${PINCH_ZOOM_MAX}, Math.max(${PINCH_ZOOM_MIN}, value));
+  }
+
+  function currentScale(sheet) {
+    var scale = parseFloat(sheet.wrap.style.getPropertyValue("--osmd-scale"));
+    if (scale > 0) return scale;
+    var width = parseFloat(sheet.wrap.style.width);
+    return width > 0 ? width / NATURAL_W : 1;
+  }
+
+  // While two fingers are down, the embed's own tap, swipe and pinch handlers
+  // must not see the gesture: the first finger is cancelled for them, the
+  // second finger and the moves are kept away. Lifting is let through.
+  var touchPointers = {};
+  var touchCount = 0;
+  var firstPointer = null;
+  var blocking = false;
+  function cancelPointer(target, id) {
+    var event;
+    try {
+      event = new PointerEvent("pointercancel", { bubbles: true, cancelable: false, pointerId: id, pointerType: "touch", isPrimary: true });
+    } catch (err) {
+      event = document.createEvent("Event");
+      event.initEvent("pointercancel", true, false);
+    }
+    var node = target && target.dispatchEvent ? target : document.body;
+    if (node) node.dispatchEvent(event);
+  }
+  window.addEventListener("pointerdown", function (event) {
+    if (event.pointerType !== "touch") return;
+    if (!touchPointers[event.pointerId]) {
+      touchPointers[event.pointerId] = true;
+      touchCount++;
+    }
+    if (touchCount === 1) {
+      firstPointer = event.pointerId;
+      blocking = false;
+      return;
+    }
+    if (!blocking) {
+      blocking = true;
+      cancelPointer(event.target, firstPointer);
+    }
+    event.stopPropagation();
+  }, true);
+  window.addEventListener("pointermove", function (event) {
+    if (blocking && event.pointerType === "touch") event.stopPropagation();
+  }, true);
+  function releasePointer(event) {
+    if (event.pointerType !== "touch" || !touchPointers[event.pointerId]) return;
+    delete touchPointers[event.pointerId];
+    touchCount = Math.max(0, touchCount - 1);
+    if (touchCount === 0) blocking = false;
+  }
+  window.addEventListener("pointerup", releasePointer, true);
+  window.addEventListener("pointercancel", releasePointer, true);
 
   function readMessage(data) {
     if (typeof data === "string") {
@@ -32,6 +178,11 @@ export const APP_SCORE_PATCH = `(function () {
     } else if (message.type === "setLayout") {
       fit = message.layout === "portrait" ? "height" : "width";
       schedule();
+    } else if (message.type === "d8rCursor") {
+      setCursorHidden(message.hidden === true);
+    } else if (message.type === "d8rSync") {
+      lastPage = "";
+      schedulePage();
     }
   });
 
@@ -114,6 +265,47 @@ export const APP_SCORE_PATCH = `(function () {
       var flick = !overflows && Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5;
       if (!flick) event.stopPropagation();
     }, true);
+    // Pinch: the page scales around the point between the fingers. The app hears
+    // the zoom when the fingers lift and keeps the slider in step.
+    var pinch = null;
+    function between(touches) {
+      var a = touches[0];
+      var b = touches[1];
+      return { x: (a.clientX + b.clientX) / 2, y: (a.clientY + b.clientY) / 2, dist: Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY) };
+    }
+    sheet.scroller.addEventListener("touchstart", function (event) {
+      if (event.touches.length !== 2) return;
+      var mid = between(event.touches);
+      var rect = sheet.wrap.getBoundingClientRect();
+      var scale = currentScale(sheet);
+      pinch = { dist: mid.dist, zoom: zoom, px: (mid.x - rect.left) / scale, py: (mid.y - rect.top) / scale, changed: false };
+    }, { passive: true });
+    sheet.scroller.addEventListener("touchmove", function (event) {
+      if (!pinch || event.touches.length < 2) return;
+      event.preventDefault();
+      var mid = between(event.touches);
+      if (pinch.dist < 8) return;
+      var next = clampZoom(pinch.zoom * mid.dist / pinch.dist);
+      if (Math.abs(next - zoom) < 0.002) return;
+      zoom = next;
+      pinch.changed = true;
+      refit();
+      var scale = currentScale(sheet);
+      var rect = sheet.wrap.getBoundingClientRect();
+      sheet.scroller.scrollLeft += rect.left + pinch.px * scale - mid.x;
+      sheet.scroller.scrollTop += rect.top + pinch.py * scale - mid.y;
+    }, { passive: false });
+    function endPinch(event) {
+      if (!pinch || (event.touches && event.touches.length >= 2)) return;
+      var changed = pinch.changed;
+      pinch = null;
+      if (changed) post({ type: "d8rZoom", zoom: Math.round(zoom * 100) / 100 });
+    }
+    sheet.scroller.addEventListener("touchend", endPinch);
+    sheet.scroller.addEventListener("touchcancel", endPinch);
+    sheet.scroller.addEventListener("scroll", schedulePage, { passive: true });
+    var pageWatch = new MutationObserver(schedulePage);
+    pageWatch.observe(sheet.stage, { subtree: true, childList: true, attributes: true, attributeFilter: ["style"] });
     if (window.ResizeObserver) {
       var observer = new ResizeObserver(function () { schedule(); });
       observer.observe(sheet.scroller);
@@ -121,6 +313,7 @@ export const APP_SCORE_PATCH = `(function () {
     var styles = new MutationObserver(function () { schedule(); });
     styles.observe(sheet.wrap, { attributes: true, attributeFilter: ["style"] });
     refit();
+    schedulePage();
   }
 
   function watch() {

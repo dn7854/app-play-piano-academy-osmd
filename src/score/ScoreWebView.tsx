@@ -11,7 +11,7 @@ import {
   type NoteTapped,
 } from "../lib/protocol";
 import { fonts, light } from "../theme";
-import { APP_SCORE_PATCH } from "./embedPatch";
+import { APP_SCORE_PATCH, appScoreCommandScript, parseAppScoreEvent, type AppScoreCommand } from "./embedPatch";
 
 function dispatchScript(command: EmbedCommand) {
   const payload = JSON.stringify(command);
@@ -32,8 +32,10 @@ export function ScoreWebView({
   waitMode,
   layout,
   zoom,
+  cursorHidden = false,
   onLoaded,
   onNoteTapped,
+  onPinchZoom,
 }: {
   pieceId: string;
   remoteXmlUrl: string | null;
@@ -48,8 +50,12 @@ export function ScoreWebView({
   waitMode: boolean;
   layout: EmbedLayoutName;
   zoom: number;
+  /** Hides the highlight bar (score view, at the start, before Play). */
+  cursorHidden?: boolean;
   onLoaded: (score: LoadedScore) => void;
   onNoteTapped: (tap: NoteTapped) => void;
+  /** Zoom after a two-finger pinch on the page. */
+  onPinchZoom?: (zoom: number) => void;
 }) {
   const webRef = useRef<WebView>(null);
   const [html, setHtml] = useState<string | null>(null);
@@ -59,12 +65,23 @@ export function ScoreWebView({
   const onTapRef = useRef(onNoteTapped);
   onLoadedRef.current = onLoaded;
   onTapRef.current = onNoteTapped;
+  const onPinchRef = useRef(onPinchZoom);
+  onPinchRef.current = onPinchZoom;
+  const [page, setPage] = useState<{ page: number; count: number } | null>(null);
   const sentLoad = useRef<string | null>(null);
   const heardReady = useRef(false);
 
   const send = useCallback((command: EmbedCommand) => {
     try {
       webRef.current?.injectJavaScript(dispatchScript(command));
+    } catch {
+      // The score view can be dismissed while a command is in flight.
+    }
+  }, []);
+
+  const sendApp = useCallback((command: AppScoreCommand) => {
+    try {
+      webRef.current?.injectJavaScript(appScoreCommandScript(command));
     } catch {
       // The score view can be dismissed while a command is in flight.
     }
@@ -112,6 +129,7 @@ export function ScoreWebView({
     heardReady.current = false;
     setPhase("loading");
     setHtml(null);
+    setPage(null);
     setNotice(offline ? "Offline. Opening the saved score view." : "Opening the score…");
   }, [pieceId, offline]);
 
@@ -153,6 +171,11 @@ export function ScoreWebView({
 
   useEffect(() => {
     if (!heardReady.current) return;
+    sendApp({ type: "d8rCursor", hidden: cursorHidden });
+  }, [cursorHidden, sendApp]);
+
+  useEffect(() => {
+    if (!heardReady.current) return;
     send({ type: "cursor", time: scoreTime, color: waitMode ? "green" : "sky" });
   }, [scoreTime, send, waitMode]);
 
@@ -161,6 +184,12 @@ export function ScoreWebView({
   }, [sendLoad]);
 
   function onMessage(event: WebViewMessageEvent) {
+    const fromPatch = parseAppScoreEvent(event.nativeEvent.data);
+    if (fromPatch) {
+      if (fromPatch.kind === "page") setPage({ page: fromPatch.page, count: fromPatch.count });
+      else onPinchRef.current?.(fromPatch.zoom);
+      return;
+    }
     const message = parseEmbedEvent(event.nativeEvent.data);
     if (!message) return;
     if (message.kind === "ready") {
@@ -173,6 +202,8 @@ export function ScoreWebView({
       send({ type: "setLayout", layout });
       send({ type: "setPlaybackActive", active: playing });
       send({ type: "setZoom", zoom });
+      sendApp({ type: "d8rCursor", hidden: cursorHidden });
+      sendApp({ type: "d8rSync" });
       sendLoad();
       return;
     }
@@ -224,6 +255,11 @@ export function ScoreWebView({
           style={[styles.web, Platform.OS === "android" ? styles.webLayer : null]}
         />
       ) : null}
+      {phase === "ready" && page && !missingOffline ? (
+        <View style={styles.pageBadge} pointerEvents="none">
+          <Text style={styles.pageText}>{page.page} / {page.count}</Text>
+        </View>
+      ) : null}
       {phase !== "ready" ? (
         <View style={styles.overlay} pointerEvents="none">
           {phase === "error" || missingOffline ? (
@@ -254,6 +290,22 @@ const styles = StyleSheet.create({
     gap: 12,
     padding: 28,
     backgroundColor: "rgba(255,252,242,0.9)",
+  },
+  // Current page, bottom right of the score just above the playback bar's timer.
+  pageBadge: {
+    position: "absolute",
+    right: 8,
+    bottom: 6,
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 9,
+    backgroundColor: "rgba(15,23,42,0.55)",
+  },
+  pageText: {
+    fontFamily: fonts.semibold,
+    color: "#f8fafc",
+    fontSize: 11,
+    lineHeight: 14,
   },
   message: {
     fontFamily: fonts.medium,

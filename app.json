@@ -62,6 +62,13 @@
           "disableFFmpeg": true
         }
       ],
+      [
+        "expo-navigation-bar",
+        {
+          "visibility": "hidden",
+          "behavior": "overlay-swipe"
+        }
+      ],
       "./plugins/withKotlinTarget",
       "./plugins/withAndroidReleaseFixes"
     ],

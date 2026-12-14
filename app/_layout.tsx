@@ -6,6 +6,7 @@ import { useEffect } from "react";
 import { Platform } from "react-native";
 import { StatusBar } from "expo-status-bar";
 import { installDiagnostics } from "../src/lib/diagnostics";
+import { useHiddenNavigationBar } from "../src/lib/navigationBar";
 import { PurchasesProvider } from "../src/purchases";
 
 installDiagnostics();
@@ -18,6 +19,7 @@ export default function RootLayout() {
     Outfit_600SemiBold,
     Outfit_700Bold,
   });
+  useHiddenNavigationBar();
 
   useEffect(() => {
     if (loaded) void SplashScreen.hideAsync();
