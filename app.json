@@ -4,7 +4,7 @@
     "slug": "d8r-piano-academy",
     "owner": "danijelbrecelj",
     "scheme": "d8rpianoacademy",
-    "version": "2.0.0",
+    "version": "2.0.1",
     "orientation": "default",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -18,7 +18,7 @@
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.danijelbrecelj.playpianoacademymobile",
-      "buildNumber": "12",
+      "buildNumber": "13",
       "infoPlist": {
         "NSMicrophoneUsageDescription": "D8R Piano Academy listens for the notes you play on an acoustic piano so Wait to play can move ahead. The audio stays on this device.",
         "UIBackgroundModes": [
