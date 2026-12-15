@@ -478,5 +478,14 @@ export function usePlayback({
     };
   }, [stop]);
 
-  return { ...snap, duration, seek, toggle, onNote, stop };
+  /** Live score clock. Updated every animation frame, unlike `snap.scoreTime` which is throttled for React. */
+  const getScoreTime = useCallback(() => scoreRef.current, []);
+
+  /** Stop and return to 0:00 (or wait to play's first note of the shown hand). */
+  const reset = useCallback(() => {
+    stop();
+    seek(0, false);
+  }, [seek, stop]);
+
+  return { ...snap, duration, seek, toggle, onNote, stop, reset, getScoreTime };
 }

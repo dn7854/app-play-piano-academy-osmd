@@ -1,11 +1,13 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Animated, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { openingAnchor, type TimedNote } from "../lib/notes";
 import { fonts } from "../theme";
 
 const NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const SABER = 12;
 const BLACK = new Set([1, 3, 6, 8, 10]);
+/** Waterfall notes are laid out per chunk of score time; only the chunk's offset moves every frame. */
+const FALL_CHUNK = 2;
 
 function isBlack(midi: number) {
   return BLACK.has(((midi % 12) + 12) % 12);
@@ -50,6 +52,7 @@ export function KeyboardDock({
   landscape,
   waterfall,
   waitMode,
+  getTime,
   onKey,
 }: {
   notes: (TimedNote & { hand?: "right" | "left" })[];
@@ -63,6 +66,8 @@ export function KeyboardDock({
   landscape: boolean;
   waterfall: boolean;
   waitMode: boolean;
+  /** Live score clock (per animation frame). Falls back to `scoreTime`, which only updates ~14 times a second. */
+  getTime?: () => number;
   onKey: (midi: number) => void;
 }) {
   const metrics = keyboardMetrics(tablet, landscape);
@@ -99,9 +104,45 @@ export function KeyboardDock({
     tapTimer.current = setTimeout(() => setTapped(null), 280);
   }
 
-  const falling = waterfall
-    ? notes.filter((note) => note.time < scoreTime + lookAhead && note.time + note.duration > scoreTime - 0.05)
-    : [];
+  // Smooth waterfall: React only re-lays out the beams when playback crosses into a new chunk
+  // (or state changes). Between those, one Animated offset is updated every frame from the live clock.
+  const base = Math.floor(scoreTime / FALL_CHUNK) * FALL_CHUNK;
+  const falling = useMemo(() => {
+    if (!waterfall) return [];
+    const out: { note: (typeof notes)[number]; index: number }[] = [];
+    const end = base + FALL_CHUNK + 0.3 + lookAhead;
+    notes.forEach((note, index) => {
+      if (note.time < end && note.time + note.duration > base - 0.1) out.push({ note, index });
+    });
+    return out;
+  }, [waterfall, notes, base, lookAhead]);
+  const fallShift = useRef(new Animated.Value(0)).current;
+  const baseRef = useRef(base);
+  const speedRef = useRef(pixelsPerSecond);
+  const clockRef = useRef(getTime);
+  const stateTimeRef = useRef(scoreTime);
+  clockRef.current = getTime;
+  stateTimeRef.current = scoreTime;
+  useLayoutEffect(() => {
+    baseRef.current = base;
+    speedRef.current = pixelsPerSecond;
+  }, [base, pixelsPerSecond]);
+  useEffect(() => {
+    if (!waterfall) return;
+    let id = 0;
+    let last = Number.NaN;
+    const tick = () => {
+      id = requestAnimationFrame(tick);
+      const time = clockRef.current ? clockRef.current() : stateTimeRef.current;
+      const y = (time - baseRef.current) * speedRef.current;
+      if (y !== last) {
+        last = y;
+        fallShift.setValue(y);
+      }
+    };
+    id = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(id);
+  }, [waterfall, fallShift]);
 
   function keyStyle(midi: number, black: boolean) {
     const isWait = waiting.includes(midi);
@@ -141,8 +182,12 @@ export function KeyboardDock({
           {waterfall && (
             <>
               <View style={[styles.fall, { height: Math.max(0, lane - SABER), width: layout.width }]}>
-                {falling.map((note, index) => {
-                  const yStart = lane - SABER - (note.time - scoreTime) * pixelsPerSecond;
+                <Animated.View
+                  pointerEvents="none"
+                  style={{ position: "absolute", left: 0, top: 0, width: layout.width, height: Math.max(0, lane - SABER), transform: [{ translateY: fallShift }] }}
+                >
+                {falling.map(({ note, index }) => {
+                  const yStart = lane - SABER - (note.time - base) * pixelsPerSecond;
                   const height = Math.max(4, note.duration * pixelsPerSecond);
                   const top = yStart - height;
                   const waitingNote = waiting.includes(note.note);
@@ -165,6 +210,7 @@ export function KeyboardDock({
                     />
                   );
                 })}
+                </Animated.View>
               </View>
               <View style={{ height: SABER }} />
             </>

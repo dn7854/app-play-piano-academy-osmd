@@ -4,6 +4,7 @@ import { ActivityIndicator, Modal, Platform, Pressable, StyleSheet, Text, View, 
 import { StatusBar } from "expo-status-bar";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
 import * as Sharing from "expo-sharing";
+import Purchases from "react-native-purchases";
 import Slider from "@react-native-community/slider";
 import * as Network from "expo-network";
 import { ApiError, fetchCollection, fetchPdfUrl, fetchPiece } from "../api/client";
@@ -263,13 +264,30 @@ export function PieceScreen({ id, collection }: { id: string; collection?: strin
       return;
     }
     try {
-      const pdfUrl = await fetchPdfUrl(piece.id, appUserId);
+      // The context id can still be null right after launch. Ask RevenueCat so the server always gets the id.
+      let userId = appUserId;
+      if (!userId) {
+        try {
+          userId = await Purchases.getAppUserID();
+        } catch {
+          userId = null;
+        }
+      }
+      const pdfUrl = await fetchPdfUrl(piece.id, userId);
       const destination = cachePath(piece.id, "pdf", pdfUrl);
       const file = await FileSystem.downloadAsync(pdfUrl, destination.endsWith(".pdf") ? destination : `${destination}.pdf`);
       const uri = file.uri;
       if (await Sharing.isAvailableAsync()) await Sharing.shareAsync(uri, { mimeType: "application/pdf", UTI: "com.adobe.pdf" });
     } catch (err) {
-      setPdfError(err instanceof Error ? err.message : "The PDF could not be downloaded.");
+      recordDiagnostic("pdf", `download failed ${err instanceof Error ? err.message : String(err)}`);
+      if (err instanceof ApiError && err.kind === "purchase") {
+        // Pro is unlocked in the app, so this is the server not confirming it. Do not say "Purchase required".
+        setPdfError(
+          `Pro is active on this device, but the PDF server could not confirm it (${err.status ?? "?"} ${err.code ?? "error"}). Try Restore purchases on the Pro screen, then try again.`,
+        );
+      } else {
+        setPdfError(err instanceof Error ? err.message : "The PDF could not be downloaded.");
+      }
     }
   }
 
@@ -467,6 +485,7 @@ export function PieceScreen({ id, collection }: { id: string; collection?: strin
               landscape={landscape}
               waterfall={!scoreShown}
               waitMode={waitMode}
+              getTime={playback.getScoreTime}
               onKey={(note) => playback.onNote(note, "key")}
             />
           </View>
@@ -489,6 +508,18 @@ export function PieceScreen({ id, collection }: { id: string; collection?: strin
           style={[styles.play, styles.floatPlay, { left: 16 + insets.left, bottom: keyMetrics.keyH + KEY_LIP + insets.bottom + 16 }]}
         >
           <PlayMark playing={transportOn} />
+        </Pressable>
+      ) : null}
+      {!scoreShown ? (
+        <Pressable
+          onPress={playback.reset}
+          accessibilityLabel="Back to 0:00"
+          style={[styles.play, styles.floatPlay, { left: 16 + 56 + 12 + insets.left, bottom: keyMetrics.keyH + KEY_LIP + insets.bottom + 16 }]}
+        >
+          <View style={styles.resetMark}>
+            <View style={styles.resetBar} />
+            <View style={styles.resetTriangle} />
+          </View>
         </Pressable>
       ) : null}
       {panel ? (
@@ -584,6 +615,18 @@ const styles = StyleSheet.create({
     borderLeftColor: "#fff",
   },
   playMarkCompact: { marginLeft: 2, borderTopWidth: 5, borderBottomWidth: 5, borderLeftWidth: 9 },
+  resetMark: { flexDirection: "row", alignItems: "center", gap: 2 },
+  resetBar: { width: 3, height: 16, borderRadius: 1, backgroundColor: "#fff" },
+  resetTriangle: {
+    width: 0,
+    height: 0,
+    borderTopWidth: 8,
+    borderBottomWidth: 8,
+    borderRightWidth: 13,
+    borderTopColor: "transparent",
+    borderBottomColor: "transparent",
+    borderRightColor: "#fff",
+  },
   pauseMark: { flexDirection: "row", alignItems: "center", gap: 4 },
   pauseMarkCompact: { gap: 3 },
   pauseBar: { width: 4, height: 14, borderRadius: 1, backgroundColor: "#fff" },
