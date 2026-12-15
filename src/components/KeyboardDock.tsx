@@ -6,7 +6,7 @@ import { fonts } from "../theme";
 const NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 const SABER = 12;
 const BLACK = new Set([1, 3, 6, 8, 10]);
-/** Waterfall notes are laid out per chunk of score time; only the chunk's offset moves every frame. */
+/** The set of rendered beams is windowed per chunk of score time. Beam positions never change with the window. */
 const FALL_CHUNK = 2;
 
 function isBlack(midi: number) {
@@ -104,8 +104,9 @@ export function KeyboardDock({
     tapTimer.current = setTimeout(() => setTapped(null), 280);
   }
 
-  // Smooth waterfall: React only re-lays out the beams when playback crosses into a new chunk
-  // (or state changes). Between those, one Animated offset is updated every frame from the live clock.
+  // Smooth waterfall: every beam sits at a fixed ABSOLUTE position (score time * speed). Only the container
+  // is translated, by one Animated value driven by the live clock. Crossing into a new chunk only adds/removes
+  // beams, it never moves the existing ones, so there is no rebasing and no frame where beams and offset disagree.
   const base = Math.floor(scoreTime / FALL_CHUNK) * FALL_CHUNK;
   const falling = useMemo(() => {
     if (!waterfall) return [];
@@ -117,16 +118,16 @@ export function KeyboardDock({
     return out;
   }, [waterfall, notes, base, lookAhead]);
   const fallShift = useRef(new Animated.Value(0)).current;
-  const baseRef = useRef(base);
   const speedRef = useRef(pixelsPerSecond);
   const clockRef = useRef(getTime);
   const stateTimeRef = useRef(scoreTime);
   clockRef.current = getTime;
   stateTimeRef.current = scoreTime;
   useLayoutEffect(() => {
-    baseRef.current = base;
     speedRef.current = pixelsPerSecond;
-  }, [base, pixelsPerSecond]);
+    // Speed changes re-lay out every beam, so move the container in the same commit.
+    fallShift.setValue((clockRef.current ? clockRef.current() : stateTimeRef.current) * pixelsPerSecond);
+  }, [pixelsPerSecond, fallShift]);
   useEffect(() => {
     if (!waterfall) return;
     let id = 0;
@@ -134,7 +135,7 @@ export function KeyboardDock({
     const tick = () => {
       id = requestAnimationFrame(tick);
       const time = clockRef.current ? clockRef.current() : stateTimeRef.current;
-      const y = (time - baseRef.current) * speedRef.current;
+      const y = time * speedRef.current;
       if (y !== last) {
         last = y;
         fallShift.setValue(y);
@@ -187,7 +188,7 @@ export function KeyboardDock({
                   style={{ position: "absolute", left: 0, top: 0, width: layout.width, height: Math.max(0, lane - SABER), transform: [{ translateY: fallShift }] }}
                 >
                 {falling.map(({ note, index }) => {
-                  const yStart = lane - SABER - (note.time - base) * pixelsPerSecond;
+                  const yStart = lane - SABER - note.time * pixelsPerSecond;
                   const height = Math.max(4, note.duration * pixelsPerSecond);
                   const top = yStart - height;
                   const waitingNote = waiting.includes(note.note);
